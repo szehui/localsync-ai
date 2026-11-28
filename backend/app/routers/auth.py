@@ -32,7 +32,7 @@ from app.models.database import (
     SmartTrigger,
     User,
 )
-from app.models.schemas import LoginRequest, TokenResponse, UserResponse, ConnectionStatus, SyncStatus, LastfmConfigRequest, LastfmConfigResponse, ListenbrainzConfigRequest, ListenbrainzConfigResponse, ListenbrainzTestResponse, HouseholdUserResponse, DeleteUserResponse
+from app.models.schemas import LoginRequest, TokenResponse, UserResponse, ConnectionStatus, SyncStatus, LastfmConfigRequest, LastfmConfigResponse, ListenbrainzConfigRequest, ListenbrainzConfigResponse, ListenbrainzTestResponse, HouseholdUserResponse, DeleteUserResponse, UserFlagsUpdate
 from app.services.navidrome import NavidromeClient
 from app.services.listenbrainz import ListenBrainzClient, ListenBrainzError, UserNotFoundError
 from app.services.sync import SyncService
@@ -46,6 +46,7 @@ from app.services.users import (
     peek_client,
     peek_sync_service,
     set_client_for_user,
+    UsernameOnOtherUrl,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,13 +55,23 @@ router = APIRouter()
 
 # ── JWT auth dependency ──────────────────────────────────────────────────────
 
-async def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+async def get_current_user(authorization: str | None = Header(default=None),
+                           db: Session = Depends(get_db)) -> dict:
     """Verify the JWT and return the *tenant*, not just the login name.
 
     Returns a dict with 'id', 'username' and 'navidrome_url'; 'id' is what
     callers scope queries by. Tokens minted before multi-user support carry no
     'uid' and are rejected rather than silently treated as user 1 — scoping to
     the wrong tenant is worse than a 401.
+
+    The token is checked against the database, not trusted on its own. A
+    signature proves who signed in, not that the account still exists: removing
+    a household member deleted their row but left their token working for the
+    rest of its 24 hours, verified live against a deleted account — `/api/auth/me`
+    and `/api/library/stats` both answered 200, and endpoints that join on the
+    user row 500'd. A deleted user must be a 401 on the next request, and the
+    username and library URL come from the row so a renamed or repointed user is
+    not served stale claims.
     """
     if authorization is None:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
@@ -76,10 +87,17 @@ async def get_current_user(authorization: str | None = Header(default=None)) -> 
             status_code=401,
             detail="Token predates multi-user support — please log in again",
         )
+
+    user = db.get(User, uid)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="This account no longer exists — please log in again",
+        )
     return {
-        "id": uid,
-        "username": payload.get("sub", "unknown"),
-        "navidrome_url": payload.get("url", ""),
+        "id": user.id,
+        "username": user.username,
+        "navidrome_url": user.navidrome_url or "",
     }
 
 
@@ -167,6 +185,12 @@ async def login(creds: LoginRequest, db: Session = Depends(get_db)):
     """
     try:
         user, _client, _version = await _connect(db, creds)
+    except UsernameOnOtherUrl as e:
+        # Credentials verified against the new URL, but this username already
+        # belongs to a tenant elsewhere. 409 with the reason, not a generic 401:
+        # the person needs to know they must use the other address.
+        logger.warning("Login refused: %s", e)
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=401, detail=f"Authentication failed: {e}")
 
@@ -195,7 +219,7 @@ async def logout(user: dict = Depends(get_current_user)):
 
 
 @router.get("/me", response_model=UserResponse)
-async def me(user: dict = Depends(get_current_user)):
+async def me(user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """Return current authenticated user info.
 
     Reads the registry without reconnecting: /me must answer even when the
@@ -211,10 +235,14 @@ async def me(user: dict = Depends(get_current_user)):
             server_version = result.get("version", "unknown")
         except Exception:
             server_version = None
+    row = db.get(User, user["id"])
     return UserResponse(
         username=user["username"],
         navidrome_url=user["navidrome_url"],
         server_version=server_version,
+        is_owner=bool(row.is_owner) if row else False,
+        auto_approve=bool(row.auto_approve) if row else False,
+        can_request=bool(row.can_request) if row else True,
     )
 
 
@@ -248,12 +276,75 @@ async def list_users(
             username=member.username,
             display_name=member.display_name,
             is_owner=bool(member.is_owner),
+            auto_approve=bool(member.auto_approve),
+            can_request=bool(member.can_request),
             created_at=member.created_at,
             last_login=member.last_login,
             listenbrainz_configured=lb_user_id is not None,
         )
         for member, lb_user_id in rows
     ]
+
+
+@router.patch("/users/{user_id}", response_model=HouseholdUserResponse)
+async def update_user_flags(
+    user_id: int,
+    update: UserFlagsUpdate,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Change another member's request policy. Owner only.
+
+    These two flags are the whole approval model, so they are the one thing a
+    non-owner must never set for themselves — otherwise "auto approve" is
+    self-service and the queue is decorative.
+
+    The owner's own flags are left editable (an owner can stop being
+    auto-approved) but ``can_request=False`` on the owner is refused: the owner
+    is the only account that can approve, so locking themselves out of asking
+    leaves the household unable to request anything.
+    """
+    caller = db.get(User, user["id"])
+    if caller is None or not caller.is_owner:
+        raise HTTPException(status_code=403,
+                            detail="Only the owner can change request permissions")
+
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if update.auto_approve is None and update.can_request is None:
+        raise HTTPException(status_code=400,
+                            detail="Provide auto_approve and/or can_request")
+
+    if update.can_request is False and target.is_owner:
+        raise HTTPException(
+            status_code=400,
+            detail="The owner cannot disable their own ability to request — "
+                   "nobody would be left to approve",
+        )
+
+    if update.auto_approve is not None:
+        target.auto_approve = update.auto_approve
+    if update.can_request is not None:
+        target.can_request = update.can_request
+    db.commit()
+    db.refresh(target)
+
+    logger.info("Owner %s set flags on user %s: auto_approve=%s can_request=%s",
+                caller.id, target.id, target.auto_approve, target.can_request)
+
+    return HouseholdUserResponse(
+        id=target.id,
+        username=target.username,
+        display_name=target.display_name,
+        is_owner=bool(target.is_owner),
+        auto_approve=bool(target.auto_approve),
+        can_request=bool(target.can_request),
+        created_at=target.created_at,
+        last_login=target.last_login,
+        listenbrainz_configured=db.get(ListenbrainzUserConfig, target.id) is not None,
+    )
 
 
 @router.delete("/users/{user_id}", response_model=DeleteUserResponse)

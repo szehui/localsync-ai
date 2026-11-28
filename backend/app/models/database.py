@@ -1,5 +1,5 @@
 import logging
-from sqlalchemy import create_engine, event, or_, Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, UniqueConstraint
+from sqlalchemy import create_engine, event, or_, Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, UniqueConstraint, Index, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime
@@ -39,8 +39,13 @@ class User(Base):
     different Navidrome instance; auth itself is still delegated to Navidrome,
     so the password here is only replayed when the backend talks upstream.
 
-    (navidrome_url, username) is unique rather than username alone: the same
-    username on two servers is two distinct tenants.
+    The unique constraint is (navidrome_url, username), but that pair is *not*
+    how identity is decided at login: a username registered at one URL refuses
+    login at another (``UsernameOnOtherUrl``) rather than minting a second
+    tenant. One Navidrome server is routinely reachable at two addresses — the
+    public hostname and a LAN IP — and the constraint cannot tell that apart
+    from a genuinely different server. Silently creating the duplicate gave the
+    user an empty account with no play history and no discovery seeds.
     """
     __tablename__ = "users"
     __table_args__ = (UniqueConstraint("navidrome_url", "username", name="uq_users_url_username"),)
@@ -50,6 +55,12 @@ class User(Base):
     navidrome_url = Column(String, nullable=False)
     navidrome_password = Column(String, nullable=False)
     is_owner = Column(Boolean, default=False)  # first user; can manage others
+    # Approval policy, per user. Default False so a new household member cannot
+    # queue downloads on the owner's bandwidth without them being seen; the
+    # owner can flip it after deciding they trust someone.
+    auto_approve = Column(Boolean, default=False)
+    # Set False to give someone read-only access (browse and search, no asking).
+    can_request = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_login = Column(DateTime, nullable=True)
 
@@ -98,6 +109,147 @@ class Album(Base):
     rating = Column(Integer, default=0)
     created_at = Column(DateTime, nullable=True)  # When added to Navidrome
     last_synced = Column(DateTime, default=datetime.utcnow)
+
+    # MusicBrainz release-group MBID — the key the whole request system hangs on.
+    # Filled from three sources, in order of cheapness (services/mbid_backfill.py):
+    # Navidrome's own tags, Lidarr's `foreignAlbumId`, then a MusicBrainz tail pass.
+    release_group_mbid = Column(String, nullable=True, index=True)
+    # Release MBID. A *different* id space from the release group: in the whole
+    # library, every album that carries both carries different values, so this
+    # must never be compared against Lidarr's release-group key.
+    mbz_album_id = Column(String, nullable=True)
+    mbid_source = Column(String, nullable=True)      # navidrome_tag|lidarr_oracle|musicbrainz_backfill
+    mbid_confidence = Column(String, nullable=True)  # high|medium|low
+    # NULL means "never attempted". Without this the backfill job cannot tell
+    # "not looked yet" from "looked, genuinely nothing there" and would re-query
+    # the unmatchable floor on every run.
+    mbid_checked_at = Column(DateTime, nullable=True)
+
+
+class AlbumAlias(Base):
+    """Alternate title for a release group, harvested from its releases.
+
+    A release group's releases carry localised titles: ``싸다9`` contains three
+    official releases, one of them titled ``PSY 9th``. Storing those lets a
+    household member find a Korean album by its English name, and makes later
+    typeahead instant without an upstream call.
+
+    Aliases belong to the release group, not to a user or a library row.
+    """
+    __tablename__ = "album_aliases"
+    release_group_mbid = Column(String, primary_key=True)
+    alias = Column(String, primary_key=True)
+    source = Column(String, nullable=False, default="release_title")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CatalogCache(Base):
+    """Cached upstream catalog responses, so repeats cost nothing.
+
+    MusicBrainz allows ~1 req/s; a typeahead that re-searched on every keystroke
+    would spend the whole budget on one user.
+    """
+    __tablename__ = "catalog_cache"
+    key = Column(String, primary_key=True)             # e.g. "search:daft punk:0"
+    kind = Column(String, nullable=False, index=True)  # search|album|artist|rails|coverart
+    payload = Column(Text, nullable=False)             # JSON
+    fetched_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class Request(Base):
+    """A user's ask for an album or artist to be added to Lidarr.
+
+    Defined here (ahead of the request workflow) because catalog cards annotate
+    ``request`` — a card has to know whether the album is already requested by
+    someone, and that fact lives in this table.
+
+    ``release_group_mbid`` is the join key everything else uses: availability is
+    decided by MBID, never by title, because the title lookup in Lidarr returns
+    the wrong album for compilation and non-Latin releases.
+    """
+    __tablename__ = "requests"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    kind = Column(String, nullable=False, default="album")      # album | artist
+    release_group_mbid = Column(String, nullable=True, index=True)
+    artist_mbid = Column(String, nullable=True, index=True)
+    artist_name = Column(String, nullable=True)
+    album_title = Column(String, nullable=True)
+    year = Column(Integer, nullable=True)
+    primary_type = Column(String, nullable=True)
+    cover_url = Column(String, nullable=True)
+    scope = Column(String, nullable=True)              # artist requests: studio|studio_eps|everything
+    parent_request_id = Column(Integer, ForeignKey("requests.id", ondelete="CASCADE"),
+                               nullable=True, index=True)
+    status = Column(String, nullable=False, default="pending", index=True)
+    note = Column(Text, nullable=True)
+    requested_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    decided_at = Column(DateTime, nullable=True)
+    decided_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    lidarr_album_id = Column(Integer, nullable=True)
+    lidarr_artist_id = Column(Integer, nullable=True)
+    last_synced_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    available_evidence = Column(String, nullable=True)  # mbid | name
+    # The status this row's notification was sent for. The reconciler may revisit
+    # a row many times (it runs every five minutes and a failed row is watched for
+    # thirty days), so without this a single failure would be announced on every
+    # cycle. Set only when a send was attempted, never on a no-op cycle.
+    notified_status = Column(String, nullable=True)
+
+    __table_args__ = (
+        Index("ix_requests_open_rg", "release_group_mbid",
+              sqlite_where=text("kind = 'album' AND status NOT IN ('denied','cancelled')"),
+              unique=True),
+    )
+
+
+class RequestVote(Base):
+    """A second user's "me too" on an existing request.
+
+    The partial unique index allows only one *open* request per release group,
+    so a duplicate request cannot become a second row — the only way to record
+    that someone else wants the same album is a vote on the existing request.
+
+    (request_id, user_id) is the primary key rather than a surrogate id: it
+    makes re-voting idempotent without a read-then-insert race, and it is the
+    only lookup either way. Both foreign keys cascade, so neither a deleted
+    request nor a deleted user leaves a vote behind.
+    """
+    __tablename__ = "request_votes"
+    request_id = Column(Integer, ForeignKey("requests.id", ondelete="CASCADE"),
+                        primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     primary_key=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Blocklist(Base):
+    """The owner's "never offer or accept this again" list.
+
+    ``scope`` says which column carries the id — ``release_group`` reads
+    ``release_group_mbid``, ``artist`` reads ``artist_mbid``. One row shape for
+    both keeps the check a single query at request time and a single filter in
+    the catalog.
+
+    A block is enforced at creation, not merely hidden in the UI: a direct
+    MBID request from a client that never saw a filtered search must still be
+    refused, otherwise the blocklist is a suggestion.
+    """
+    __tablename__ = "blocklist"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scope = Column(String, nullable=False, default="release_group")
+    release_group_mbid = Column(String, nullable=True, index=True)
+    artist_mbid = Column(String, nullable=True, index=True)
+    # Labels, not identity: the list is rendered from these instead of paying a
+    # MusicBrainz call per row, and they are whatever the caller knew at the
+    # time. Matching is always by MBID.
+    artist_name = Column(String, nullable=True)
+    album_title = Column(String, nullable=True)
+    reason = Column(Text, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class Track(Base):
@@ -195,6 +347,29 @@ class LidarrConfig(Base):
     id = Column(Integer, primary_key=True, default=1)
     url = Column(String, nullable=False)
     api_key = Column(String, nullable=False)
+
+
+class NotificationConfig(Base):
+    """Singleton table for outbound notifications (a Discord webhook).
+
+    ``webhook_url`` is a credential: anyone holding it can post to the channel,
+    so it is never returned to the client in full and never logged. The API
+    reports a masked form instead (see ``services.notifier.mask_webhook``).
+
+    ``events`` is a JSON array of event names, so a household that only wants
+    "your album arrived" can turn off the request chatter without another
+    migration. An absent row means notifications are off.
+    """
+    __tablename__ = "notification_config"
+    id = Column(Integer, primary_key=True, default=1)
+    webhook_url = Column(Text, nullable=False)
+    enabled = Column(Boolean, default=True)
+    events = Column(Text, nullable=True)  # JSON list of event names
+    # Where the app is reachable, so an embed can link to the requests page.
+    # Optional: the reconciler sends notifications with no HTTP request in hand
+    # and therefore no Host header to borrow.
+    base_url = Column(String, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class ListenbrainzConfig(Base):
@@ -345,13 +520,22 @@ class DiscoveryOffer(Base):
 
 
 class DiscoveryState(Base):
-    """Singleton row describing the last discovery refresh.
+    """Per-user status of the last discovery refresh.
 
-    The refresh is a background job (rate-limited upstream calls), so the UI
-    polls this to know whether to show a spinner or the feed.
+    Keyed by ``user_id``, not a singleton row. The refresh is a per-user
+    background job, and a shared row meant the Discover page showed whoever
+    refreshed last — one person's error text appearing on another person's page,
+    with their own counts attached.
+
+    A user with no row yet has never refreshed; the caller creates it on read
+    (see ``services.discovery.get_state``). Deleting a user takes the row.
     """
     __tablename__ = "discovery_state"
-    id = Column(Integer, primary_key=True, default=1)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     last_run = Column(DateTime, nullable=True)
     last_status = Column(String, nullable=True)  # ok | running | error: ...
     last_error = Column(Text, nullable=True)
@@ -359,6 +543,42 @@ class DiscoveryState(Base):
     candidates_seen = Column(Integer, default=0)
     offers_added = Column(Integer, default=0)
     calls_made = Column(Integer, default=0)
+    # Seeds that came from ListenBrainz history rather than library play
+    # counts. Kept separate because the two pools fail differently: a run whose
+    # lb_seeds_used is 0 is seeded only by what Navidrome counted, which is a
+    # narrower slice of taste than the user expects from "my listen history".
+    lb_seeds_used = Column(Integer, default=0)
+    # Rows aged out of the feed this run. Without an expiry the ledger only ever
+    # grows, and a feed nobody acts on stays frozen forever.
+    offers_expired = Column(Integer, default=0)
+
+
+class DiscoverySeedUse(Base):
+    """One seed recording a user's feed has already explored.
+
+    Labs neighbours are cached per recording for 7 days, so re-seeding the same
+    track always yields the same candidates — and since the offers ledger never
+    resurrects a row, repeated runs against an unchanged seed set can only ever
+    add zero. Rotating the pool is what makes the feed renew.
+
+    Existence of a row means "used at most `used_at`"; the refresh reads recent
+    rows and pushes those seeds to the back of the queue rather than excluding
+    them, so a thin pool still produces a feed.
+    """
+    __tablename__ = "discovery_seed_uses"
+    __table_args__ = (
+        UniqueConstraint("user_id", "recording_mbid",
+                         name="uq_discovery_seed_use_user_mbid"),
+    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    recording_mbid = Column(String, nullable=False, index=True)
+    used_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 def get_db():
@@ -374,12 +594,68 @@ def init_db():
     # Migrate existing tables: add columns that may not exist yet
     import sqlalchemy as sa
     inspector = sa.inspect(engine)
+
+    # Request workflow flags on users. This runs FIRST, before any ORM query:
+    # the ORM selects every mapped column, so `_migrate_multi_user` and the
+    # discovery rebuilds below would fail with "no such column: users.auto_approve"
+    # on an upgraded database. create_all() does not alter existing tables, which
+    # is exactly the upgraded case.
+    user_columns = [c["name"] for c in inspector.get_columns("users")]
+    with engine.connect() as conn:
+        if "auto_approve" not in user_columns:
+            # Default 0: a new account cannot queue downloads until the owner
+            # decides otherwise. The explicit DEFAULT matters — existing rows
+            # must read as "not approved", and NULL is neither.
+            conn.execute(sa.text(
+                "ALTER TABLE users ADD COLUMN auto_approve BOOLEAN DEFAULT 0"
+            ))
+            logger.info("Migrated users: added auto_approve")
+        if "can_request" not in user_columns:
+            conn.execute(sa.text(
+                "ALTER TABLE users ADD COLUMN can_request BOOLEAN DEFAULT 1"
+            ))
+            logger.info("Migrated users: added can_request")
+        if "auto_approve" not in user_columns:
+            # The owner is implicitly trusted: the household model is that members
+            # ask and the owner approves, but the owner asking themselves is just
+            # friction. Set only inside this one-time upgrade window, so an owner
+            # who later turns auto-approve off keeps it off across restarts.
+            conn.execute(sa.text(
+                "UPDATE users SET auto_approve = 1 WHERE is_owner = 1"
+            ))
+            logger.info("Migrated users: owner auto-approve enabled")
+        conn.commit()
+
     columns = [c["name"] for c in inspector.get_columns("generated_playlists")]
     if "seed_playlist_id" not in columns:
         with engine.connect() as conn:
             conn.execute(sa.text("ALTER TABLE generated_playlists ADD COLUMN seed_playlist_id VARCHAR"))
             conn.execute(sa.text("ALTER TABLE generated_playlists ADD COLUMN seed_playlist_name VARCHAR"))
             conn.commit()
+
+    # MusicBrainz ids on albums, for the request catalog. Deployed databases
+    # already hold library rows, so these must be added in place rather than
+    # relying on create_all() to rebuild the table.
+    album_columns = [c["name"] for c in inspector.get_columns("albums")]
+    album_additions = {
+        "release_group_mbid": "VARCHAR",
+        "mbz_album_id": "VARCHAR",
+        "mbid_source": "VARCHAR",
+        "mbid_confidence": "VARCHAR",
+        "mbid_checked_at": "DATETIME",
+    }
+    missing_album = {name: ddl for name, ddl in album_additions.items()
+                     if name not in album_columns}
+    if missing_album:
+        with engine.connect() as conn:
+            for name, ddl in missing_album.items():
+                conn.execute(sa.text(f"ALTER TABLE albums ADD COLUMN {name} {ddl}"))
+            conn.execute(sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_albums_release_group_mbid "
+                "ON albums (release_group_mbid)"
+            ))
+            conn.commit()
+        logger.info("Migrated albums: added %s", ", ".join(missing_album))
 
     # ListenBrainz support: recording MBID + normalized search key on tracks.
     track_columns = [c["name"] for c in inspector.get_columns("tracks")]
@@ -413,6 +689,51 @@ def init_db():
         with engine.connect() as conn:
             conn.execute(sa.text("ALTER TABLE smart_triggers ADD COLUMN mix_kind VARCHAR"))
             conn.commit()
+
+    # Request notifications: the row remembers which status it announced, so the
+    # five-minute reconciler cannot re-announce a failure on every cycle.
+    # `create_all()` builds this for a fresh database and never touches an
+    # existing table, so an upgraded install needs the ALTER.
+    if inspector.has_table("requests"):
+        request_columns = [c["name"] for c in inspector.get_columns("requests")]
+        if "notified_status" not in request_columns:
+            with engine.connect() as conn:
+                conn.execute(sa.text(
+                    "ALTER TABLE requests ADD COLUMN notified_status VARCHAR"))
+                conn.commit()
+            logger.info("Migrated requests: added notified_status")
+
+    # Blocklist rows carry their own labels so the owner can recognise an entry
+    # without a MusicBrainz call per render.
+    if inspector.has_table("blocklist"):
+        block_columns = [c["name"] for c in inspector.get_columns("blocklist")]
+        missing_block = [name for name in ("artist_name", "album_title")
+                         if name not in block_columns]
+        if missing_block:
+            with engine.connect() as conn:
+                for name in missing_block:
+                    conn.execute(sa.text(
+                        f"ALTER TABLE blocklist ADD COLUMN {name} VARCHAR"))
+                conn.commit()
+            logger.info("Migrated blocklist: added %s", ", ".join(missing_block))
+
+    # Discovery: seeds from ListenBrainz history and a feed that renews.
+    # `create_all()` builds discovery_seed_uses on a fresh database; an upgraded
+    # one only needs the two new counters on discovery_state.
+    if inspector.has_table("discovery_state"):
+        state_columns = [c["name"] for c in inspector.get_columns("discovery_state")]
+        missing_state = {name: ddl for name, ddl in (
+            ("lb_seeds_used", "INTEGER DEFAULT 0"),
+            ("offers_expired", "INTEGER DEFAULT 0"),
+        ) if name not in state_columns}
+        if missing_state:
+            with engine.connect() as conn:
+                for name, ddl in missing_state.items():
+                    conn.execute(sa.text(
+                        f"ALTER TABLE discovery_state ADD COLUMN {name} {ddl}"))
+                conn.commit()
+            logger.info("Migrated discovery_state: added %s",
+                        ", ".join(missing_state))
 
     # Backfill search_key from existing rows (no Navidrome calls needed).
     # recording_mbid CANNOT be backfilled — it requires a library resync.
@@ -477,6 +798,89 @@ def init_db():
         ]
         if "user_id" not in offer_columns:
             _rebuild_discovery_offers(offer_columns)
+
+    # Per-user discovery state. The old table was a singleton (`id=1`), which
+    # multi-user turned into a bug: the Discover page showed whichever user
+    # refreshed last. The single legacy row belongs to the sole listener, i.e.
+    # the owner — the same attribution rule as the offers rebuild above, and the
+    # counts are worth keeping because they describe a real run.
+    if inspector.has_table("discovery_state"):
+        state_columns = [
+            c["name"] for c in inspector.get_columns("discovery_state")
+        ]
+        if "user_id" not in state_columns:
+            _rebuild_discovery_state(state_columns)
+
+def _rebuild_discovery_state(legacy_columns: list[str]) -> None:
+    """Recreate discovery_state keyed by user, keeping the one legacy row.
+
+    SQLite cannot swap a primary key in place, so the table is rebuilt the same
+    way ``_rebuild_discovery_offers`` does it. Unlike the offers table there is
+    at most one legacy row, and it is not ambiguous: pre-multi-user installs had
+    exactly one listener, so it belongs to the owner.
+
+    If no owner can be determined the rebuild is skipped rather than guessing —
+    handing one tenant another person's discovery counters would make their
+    Discover page claim a run that never happened. The consequence of skipping
+    is loud (the feed errors on the missing column) instead of subtly wrong.
+    """
+    import sqlalchemy as sa
+
+    table = Base.metadata.tables["discovery_state"]
+    existing = set(legacy_columns)
+    copy_columns = [
+        c.name for c in table.columns if c.name != "user_id" and c.name in existing
+    ]
+
+    with SessionLocal() as db:
+        owner = db.query(User).filter_by(is_owner=True).first()
+        if owner is None:
+            users = db.query(User).limit(2).all()
+            if len(users) == 1:
+                owner = users[0]
+        owner_id = owner.id if owner is not None else None
+
+    if owner_id is None:
+        logger.warning(
+            "Discovery state: no owner user exists to attribute the legacy row "
+            "to — leaving discovery_state on the pre-multi-user schema. Set "
+            "is_owner=True on the account that owns the old discovery run and "
+            "restart."
+        )
+        return
+
+    copy_sql = ", ".join(copy_columns)
+    insert_sql = (
+        f"INSERT INTO discovery_state (user_id, {copy_sql}) "
+        f"SELECT :owner_id, {copy_sql} FROM discovery_state_old"
+    )
+
+    with engine.connect() as conn:
+        conn.execute(
+            sa.text("ALTER TABLE discovery_state RENAME TO discovery_state_old")
+        )
+        # Named indexes survive a rename and index names are global in SQLite,
+        # so they must go before the new table is created. (The old table had no
+        # explicit indexes, but this keeps the rebuild identical to the offers
+        # one and safe if that changes.)
+        stale_indexes = conn.execute(sa.text(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='discovery_state_old' AND name NOT LIKE 'sqlite_%'"
+        )).scalars().all()
+        for name in stale_indexes:
+            conn.execute(sa.text(f'DROP INDEX IF EXISTS "{name}"'))
+
+        table.create(bind=conn)
+        # The legacy table may be empty (a fresh install that never refreshed),
+        # in which case the SELECT simply matches nothing.
+        result = conn.execute(sa.text(insert_sql), {"owner_id": owner_id})
+        conn.execute(sa.text("DROP TABLE discovery_state_old"))
+        conn.commit()
+
+    logger.info(
+        "Discovery state: rebuilt per-user, %s legacy row(s) attributed to owner %s",
+        result.rowcount, owner_id,
+    )
 
 
 def _rebuild_discovery_offers(legacy_columns: list[str]) -> None:
@@ -610,6 +1014,8 @@ def _migrate_multi_user(db) -> None:
                 navidrome_url=legacy_conn.url,
                 navidrome_password=legacy_conn.password,
                 is_owner=True,
+                # The owner does not queue requests for their own approval.
+                auto_approve=True,
             )
             db.add(owner)
             db.flush()  # populate owner.id before child rows reference it

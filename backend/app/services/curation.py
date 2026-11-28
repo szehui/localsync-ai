@@ -190,6 +190,43 @@ def normalize_scores(candidates, span: float = BASE_SCORE_SPAN) -> list:
     return out
 
 
+def passes_strictness(track, seed, strictness: int) -> bool:
+    """Does `track` match `seed` closely enough for strictness level 1-5?
+
+    Lives here rather than in the playlists router so the builder, the router
+    and the scheduler can all share one definition — it is a pure predicate over
+    two track objects, which is exactly what this module is for.
+    """
+    if strictness <= 1:
+        return True  # No filtering
+    if strictness >= 5:
+        # Strict: same artist AND same genre
+        return bool(
+            track.artist_id == seed.artist_id
+            and track.genre
+            and seed.genre
+            and track.genre.lower() == seed.genre.lower()
+        )
+    if strictness >= 4:
+        # High: same genre
+        return bool(
+            track.genre
+            and seed.genre
+            and track.genre.lower() == seed.genre.lower()
+        )
+    if strictness >= 3:
+        # Medium: same artist OR same genre
+        same_artist = track.artist_id == seed.artist_id
+        same_genre = (
+            track.genre
+            and seed.genre
+            and track.genre.lower() == seed.genre.lower()
+        )
+        return bool(same_artist or same_genre)
+    # Low (2): same artist OR same album
+    return bool(track.artist_id == seed.artist_id or track.album_id == seed.album_id)
+
+
 def diversify(candidates, limit: int, rng=None, artist_penalty: float = ARTIST_PENALTY,
               genre_penalty: float = GENRE_PENALTY, artist_penalty_cap: int = 3,
               genre_window: int = 3) -> list:

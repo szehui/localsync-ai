@@ -8,9 +8,11 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
 from app.models.database import init_db, engine, SessionLocal, SmartTrigger
 from app.routers import auth, library, playlists, triggers
-from app.routers import youtube_import, discovery
+from app.routers import youtube_import, discovery, catalog
+from app.routers import requests as requests_router
+from app.routers import notifications, blocklist
 from app.config import settings
-from app.services.scheduler import init_scheduler, add_trigger_job
+from app.services.scheduler import init_scheduler, add_trigger_job, add_request_sync_job
 from app.services.lidarr import LidarrService
 
 logging.basicConfig(level=logging.INFO)
@@ -64,6 +66,13 @@ async def lifespan(app: FastAPI):
     # Load existing trigger jobs from DB
     load_existing_triggers()
 
+    # Keep request status honest against Lidarr and the library. Registered
+    # after the scheduler starts; the cycle short-circuits when nothing is open.
+    try:
+        add_request_sync_job()
+    except Exception as exc:  # noqa: BLE001 - a bad reconciler must not stop startup
+        logger.warning("Could not schedule the request reconciler: %s", exc)
+
     # Try to restore Lidarr connection from saved config
     from app.models.database import LidarrConfig
     db = SessionLocal()
@@ -108,6 +117,10 @@ app.include_router(playlists.router, prefix="/api/playlists", tags=["playlists"]
 app.include_router(triggers.router, prefix="/api/triggers", tags=["triggers"])
 app.include_router(youtube_import.router, prefix="/api/youtube-import", tags=["youtube-import"])
 app.include_router(discovery.router, prefix="/api/discovery", tags=["discovery"])
+app.include_router(catalog.router)
+app.include_router(requests_router.router)
+app.include_router(notifications.router)
+app.include_router(blocklist.router)
 
 
 @app.get("/api/health")

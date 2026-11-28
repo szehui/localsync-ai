@@ -1,5 +1,467 @@
 # LocalSync AI — Development Log
 
+## 2026-11-28 — Phase 6: discovery fed by listen history, and a feed that renews
+
+The discovery feed had been frozen at 255 offers since 11-24, and refreshing it
+added zero. Three separate causes, all invisible from the UI.
+
+**Seeds never came from ListenBrainz.** `select_seeds` read `TrackAnnotation`,
+which the library sync writes from Navidrome's play counts on the last ~50
+played albums. Against a 2,087-listen account that pool was 66 artists. Measured
+against Labs, those seeds returned neighbours 5 times out of 12, while 89
+artists present only in listen history returned 9 of 12 — the "half the seeds
+are dead" problem we had documented was largely a symptom of where seeds came
+from. Seeds now come from both pools: play counts, and history out to 90 days.
+A fixed quota (half the budget) goes to history-only artists, because merging
+and truncating would let the play-count pool fill every slot and quietly keep
+the old bias.
+
+**The seed list never rotated.** Labs caches neighbours per recording for 7
+days and the ledger never resurrects an offered row, so the same 30 seeds
+yielded the same candidates forever. Seeds actually scanned now go into
+`discovery_seed_uses`, and seeds used in the last 14 days are pushed to the back
+of their pool. Rotation runs *before* the quota merge — rotating afterwards is a
+no-op, because the merge has already truncated to the budget. That ordering bug
+was live in the first cut and the rotation test caught it.
+
+**Ownership was checked against half a library.** Triage compared recording
+MBIDs against the local album mirror, which held 1,318 of the 2,656 album MBIDs
+Navidrome reports. No false discoveries had shipped yet, but only by luck.
+Triage now also checks the candidate's release group against a set unioned from
+the mirror and a live native-API walk, so a different edition of an owned album
+counts as owned rather than as a gap.
+
+Offers also expire: `offered` rows unseen for 45 days become `expired`.
+`dismissed` and `saved` are decisions and never age out.
+
+Deployed and run twice against the live stack. Cold run: 30 seeds (15 from
+history) → 300 candidates → **172 new offers** in 8 Labs calls. Second run →
+**122 more**, from entirely different seeds (Imagine Dragons, Gorillaz,
+Paramore, Conan Gray, Soundgarden, Vance Joy), which is the renewal working.
+Feed grew 255 → 549 offers over 255 artists, and a re-check of all 549 against
+the live Navidrome found **0 owned albums** — the first time that check has run
+with full coverage rather than on the mirror alone.
+
+1,034 tests, including a migration test for the two new `discovery_state`
+columns on an upgraded database.
+
+## 2026-11-28 — Phase 5: notifications and the blocklist
+
+Two gaps closed, and a bug that had been breaking discography requests since
+Phase 3.
+
+**Request parents were failing every five minutes.** An artist request carries no
+release-group MBID — its children do. The reconciler treats "the album is gone
+from Lidarr" as `failed`, so every cycle it looked up an album that could never
+exist and marked the parent failed while its children downloaded happily. Parents
+belong to `_roll_up_parents`, which derives their status from the children; the
+per-row pass now skips them. Nothing caught this because no discography request
+had been reconciled in production yet, and the rollup test never asserted that
+the row pass left parents alone.
+
+### Notifications
+
+A Discord webhook, owner-configured, three events: `request.created`,
+`request.available`, `request.failed`. Fired from the router on creation and from
+the reconciler on transition, collected during the cycle and sent after the
+commit — an HTTP call inside the per-row savepoint would hold a write lock for
+the length of a network round trip.
+
+**Once per status, not once per cycle.** The reconciler runs every five minutes
+over every open request, so a naive implementation announces a failure forever.
+`requests.notified_status` records what was announced; `retry` clears it, because
+a second attempt deserves its own notification.
+
+**Discographies announce once.** Children of an artist request stay quiet; the
+parent fires when the last album lands. Thirty individual "album available"
+messages for one ask is spam, and the parent is the thing the user asked for.
+
+**The webhook URL is a credential**, so it is write-only over the API: `GET`
+returns `http://172.22.0.1:8899/…` and never the token, the log line carries the
+same mask, and a `PUT` without a URL keeps the stored one so the form can be
+saved without re-pasting a secret.
+
+**Two UI bugs found by watching it fail.** The `Enabled` checkbox defaulted
+unchecked for an unconfigured webhook, so "Save" stored `enabled=false` and only
+the test button worked — the test endpoint ignores the flag by design, which is
+exactly what made the bug invisible. And the API reported *subscribed* events
+rather than stored ones, so pausing blanked the checkbox list and resuming would
+have come back with nothing ticked.
+
+### Blocklist
+
+Owner-only, two scopes: one release group or a whole artist. Enforced in four
+places, because hiding is not refusing: creation is refused server-side (a client
+that never saw a filtered search must still be told no), search drops blocked
+cards, rails drop them, and artist pages keep them — greyed, labelled, not
+requestable — since an album silently missing from a discography reads as a bug.
+The artist plan skips blocked albums and reports how many it skipped.
+
+### Verified
+
+Against a real HTTP sink and the live stack: test message delivered as a
+well-formed embed; `New request: Portishead — Dummy` arrived with artist, year,
+requester and cover art; blocking *Third* removed it from search results while
+the artist page kept it greyed; unblocking restored it; a member account got 403
+from both new APIs and does not see the Manage tab. `1,003` backend tests pass.
+
+Discography completion was verified with a fake Lidarr in tests, not live — no
+download finished during the session, so `request.available` has never been seen
+end to end. Worth knowing.
+
+## 2026-11-28 — Phase 3: status truth
+
+Requests now report what is *true* instead of what was asked for. A row moves
+`approved → downloading → imported → available`, and every step is evidence from
+Lidarr or the library, never from the request itself.
+
+**The failure mode this exists to prevent.** Phase 2 could say "approved" and
+mean nothing: Lidarr accepted the album, then found no release, and the row sat
+there forever. Worse, `POST /album` makes Lidarr create the artist *and* its
+whole discography, so a matching album row can exist having never been asked for.
+An album row is not evidence. Album **statistics** are.
+
+**One fetch each, not one per request.** The queue (42 records live) and the
+history (43,749 records, top 100 read) are pulled once per cycle and indexed by
+album id. Ten open requests used to mean ten identical queue pulls.
+
+**The ladder only goes up.** Lidarr removes a record from the queue *before* the
+importer writes the files, so a cycle that sees an empty queue and no files must
+not demote `downloading` to `approved`. `failed` is the one state that can be
+left, and only on positive evidence (files appeared) — silence never undoes a
+failure, because that is what the retry action is for.
+
+**Honest about the last mile.** Files in Lidarr but not yet scanned by Navidrome
+is `imported`, not `available`: the library cannot play it. Verified live on
+*Coldplay — A Rush of Blood to the Head*, which Lidarr holds completely and
+Navidrome does not have — one instance of the pre-existing 499-album gap, now
+visible instead of invisible.
+
+**Two real bugs found on the way.** `catalog.OPEN_STATUSES` read
+`("pending", "approved", "processing")` — `processing` is not a status in this
+state machine, and `downloading`/`imported` were missing, so a card for an album
+already being downloaded still offered "Request". It is now derived from the one
+status machine in `services/requests.py`. And `albumImportIncomplete` fires on
+every partial import (3 of the 5 most recent live history events) — treating it
+as a failure would have marked healthy downloads dead.
+
+**Deliberate deviation:** a vanished album is reported `failed` ("no longer in
+Lidarr — retry to add it again") rather than silently re-added. Re-adding an
+album someone deleted in Lidarr is resurrecting content they removed on purpose.
+
+Deployed and verified live: `available` via MBID evidence (TWICE — *&TWICE*),
+`downloading` from the real queue (*2Pac — Better Dayz*), `imported`
+(*A Rush of Blood to the Head*), second cycle changed 0, idle cycle returns zeros
+in 33 ms with no Lidarr calls, `POST /api/requests/sync` owner-only (401 anon).
+
+909 tests (70 new). Phase 4 (the UI) is next; nothing in the browser exposes
+any of this yet.
+
+## 2026-11-28 — Phase 4: the browser UI, and three bugs it exposed
+
+Search, album detail, artist discography, and the requests queue are usable by
+someone who is not holding curl. Nothing here is new *logic* — the point is that
+the phase-1-through-3 machinery had never been driven by the frontend, and
+driving it surfaced three production bugs that 909 green tests did not.
+
+### 1. `/catalog/rails` returned 500
+
+`lb_rails` parsed ListenBrainz popularity as `{mbid: count}`. The live API
+returns a **list of objects**:
+
+```
+[{"artist_mbid": "...", "total_listen_count": 77081947, "total_user_count": 366682}]
+```
+
+The unit tests encoded the same wrong assumption as the code, with fixtures
+written from it, so they passed while the endpoint 500ed on first live call.
+This is the failure mode a fake client invites: it asserts the shape you
+imagined. Both shapes parse now, and the fixtures carry the live payload
+verbatim (with a comment saying so, and where it came from).
+
+### 2. Every rail card rendered a blank title
+
+The fresh-releases feed has **no `release_group_name` field, and no `title`
+either** — zero of 3,597 live rows. Albums are named in `release_name`; the code
+read the two keys that do not exist and fell back to `""`. Same root cause as
+above: the test fixture invented the keys.
+
+Also fixed: 72% of rows carry `caa_release_mbid`, so artwork is now built from
+it directly (CAA redirects to the image, so it is a usable `<img>` src with no
+API call) instead of a per-album Cover Art Archive lookup.
+
+### 3. MusicBrainz was unreachable — a network bug, not a code bug
+
+Every search returned `503 MusicBrainz is busy`. The cause: MusicBrainz resolves
+to a Hetzner IPv6 address first; **Docker's default bridge is IPv4-only**; and
+on this network the IPv4 path to `142.132.241.153` stalls mid-TLS-handshake
+(`unexpected eof while reading`) from the host *and* from containers, while the
+IPv6 path is healthy. PMTU was ruled out (full-size ICMP passes), SNI filtering
+was ruled out (no-SNI handshake to the bare IP fails identically), and no tunnel
+is involved (`ip route` is plain wifi via the router).
+
+Fix: the compose network is dual-stack (`fd00:22:1::/64`). Docker sets up NAT66
+itself — no host firewall or sysctl changes. Both upstreams return 200 from
+inside the container now. Worth remembering: this class of failure looks exactly
+like an application error from the logs, and the app's own 503 mapping is what
+made it look deliberate.
+
+### Fixed while wiring
+
+- **Rails returned 3,597 cards in 37 seconds.** A rail is browsed, not
+  paged. Now sliced to 24 after sorting newest-first, with a 200-row pool for
+  ranking. ~3s.
+- **"Trending" ranked by artist popularity**, so the rail for *new releases*
+  surfaced Queen and Depeche Mode — artists with large back-catalogue followings
+  who happen to have a release this fortnight. It ranks by release-group listens
+  now, which is what the label claims.
+- **Search never used the cache module it imported.** Every debounced query cost
+  a MusicBrainz request. Upstream payloads are cached for 10 minutes; ownership
+  and request badges are deliberately *not* cached, so an album requested a
+  minute ago does not reappear as requestable. The cache key is versioned
+  (`v2`) because the first version of this change was invisible for ten minutes
+  — every query cached under the old behaviour served an empty artist list.
+- **Artist suggestions were only offered when nothing matched.** "twice"
+  returns nine albums titled *Twice* by unrelated artists and buries TWICE;
+  there was no route from that page to the band. The strip is unconditional.
+- **`/auth/me` had no permission fields.** The UI needs `is_owner` to decide
+  whether to show Approve; discovering it from a 403 is a worse answer than not
+  showing the button. Read from the database on every call, never from the JWT.
+- **Retry appeared on approved requests.** Approved requests are already moving
+  — the reconciler owns that, and "Check now" is how you force it. Retry is for
+  `failed`.
+
+### Verified in the browser, end to end
+
+Signed in (token injected into localStorage — no password handled by the
+browser), home rails render with titles and covers; *Season of Bloodshed* opened
+in the modal; **Request album** flipped the badge to **Approved** with "Sent to
+Lidarr, waiting for a download"; the database agreed (`request 1,
+lidarr_album_id 4894`). Requests tab showed the row with owner and relative
+time. Searching "twice" showed the artist strip above the results; clicking
+TWICE opened 39 albums with "9 in your library" and a scope selector that
+re-planned from **2 to request** to **30** on switching to albums+EPs.
+
+Cleanup: the test created artist 506 *and* 5 albums (`POST /album` creates the
+whole discography), all removed; the request row deleted; the queue is empty
+again. The cleanup script guards artist deletion on the artist having been
+created in the last two hours — a sibling-count check would have been wrong,
+because the request produces five siblings, not one.
+
+922 tests (13 new), including `test_catalog_rails.py`, which exercises the rails
+*composition* — the old rails tests mocked the service at the router boundary,
+which is how a 500 hid behind a green suite.
+
+## 2026-11-28 — Phase 2: the request write-path (music Seerr)
+
+Requests, approval, and the Lidarr push. Everything is keyed by **release-group
+MBID**; the title-based `album/lookup` path is never used for a request.
+
+### Why MBID, concretely
+Phase 1's discovery "Add" called `add_single_album(artist_name, release_name)`.
+Live evidence of the failure: the *Shang-Chi* soundtrack resolved to **Savage
+Mode** — right artist, wrong album, queued for download while the UI said
+"Added to Lidarr". `album/lookup?term=<names>` ranks by relevance and the top hit
+is whatever MusicBrainz thinks is closest. A request therefore resolves its
+release group first (`album/lookup?term=mbid:<uuid>`) and refuses when Lidarr has
+no row for *that* id (`unresolved`), rather than substituting a neighbour.
+
+### Data model
+- `requests` (+ `request_votes`, `blocklist`): one row per ask, with the display
+  fields cached so the list and approval need no upstream calls.
+- **Partial unique index** `ix_requests_open_rg` on `(user_id, release_group_mbid)
+  WHERE kind='album' AND status NOT IN ('denied','cancelled')`. A second ask for
+  the same album becomes a **vote** (201, same id) instead of a duplicate Lidarr
+  add; the index is what makes that race-safe, so the insert path catches
+  `IntegrityError` and converts it to a vote rather than pre-checking and hoping.
+- `users.auto_approve` / `users.can_request`. Owner defaults to auto-approve,
+  members do not — matching Seerr: members ask, the owner approves, and the owner
+  does not queue requests for their own permission. The owner UPDATE runs only in
+  the one-time "column is new" window so a deliberate opt-out survives restarts.
+
+### Lifecycle
+`pending → approved → downloading → imported / partially_available → available`,
+with `denied` (owner) and `cancelled` (requester or owner) as the only states that
+free the release group for a new request. A transient Lidarr failure stays
+`approved` with `last_error` set rather than becoming `failed`, because 503 from
+Lidarr's MusicBrainz proxy is throttling, not a verdict.
+
+### Found live, fixed
+MusicBrainz answers **400**, not 404, for a well-formed UUID it has never seen, so
+the client's `allow_404` flag did not cover it and `POST /api/requests` returned an
+HTML 500 page on a bogus MBID. Now translated: 4xx → `404 not_found`, 5xx/transport
+→ `503 upstream`. Both pinned by tests.
+
+Also folded in here (deferred from the previous entry): **`discovery_state` is now
+per-user**, `user_id` primary key, legacy singleton row attributed to the owner.
+Under multi-user the singleton showed whichever user refreshed last, so one
+person's error could appear on another's Discover page.
+
+### Verified live, against the real stack
+Minted a session token and drove the running app:
+- `POST /api/requests` → 201 pending with real MusicBrainz metadata (Boards of
+  Canada — *Hooper Bay*); Lidarr album count unchanged while pending (4753 → 4753)
+- duplicate ask → 201, **same request id** (vote, not a second row)
+- `approve` → 200 approved, `add_albums_by_mbid` resolved the MBID and monitored
+  the album; `monitoring_ok` verified against `GET /album`
+- bogus MBID → 404 `not_found`, nothing created
+- `lookup_album_by_mbid` on an owned MBID → found; on a bogus one → `None`
+
+Test album removed from Lidarr afterwards (`DELETE /album/4893?deleteFiles=false`,
+4754 → 4753, confirmed gone); test request rows removed.
+
+One thing worth knowing: Lidarr's `RefreshArtist` runs asynchronously after an add
+and can re-create album rows unmonitored moments after a collapse pass. The
+monitor pass therefore *verifies* against `GET /album` and reports
+`monitoring_ok=False` instead of assuming success; a retry converges.
+
+**839 tests passing** (769 at Phase 1 close; 70 new).
+
+## 2026-11-27 — Duplicate tenant from a second Navidrome URL
+
+Discovered page showed "no seeds available: this user has no played tracks with a
+recording MBID". The message was accurate but the cause was not the library: there
+were **two tenants named `sze`**. The owner row (`id=1`,
+`https://navidrome.hui-family.org`) held all 618 annotations and 255 discovery
+offers; a second row (`id=2`, `http://192.168.4.205:4533`, created minutes earlier
+by a login) held nothing but an empty ListenBrainz config. The session was scoped
+to the empty one, so discovery correctly found no seeds.
+
+`get_or_create_user` keys on `(url, username)`, and that is deliberate — the same
+username on two real Navidrome servers must be two tenants. But one server is
+routinely reachable at two addresses (public hostname *and* LAN IP), and the key
+cannot tell that apart from two servers. Logging in at the second address quietly
+minted a second account with none of the user's history.
+
+### Decision (reverses the earlier contract, on evidence)
+A login for a username that already exists at a **different URL** is now refused
+with `409` and a message naming the URL that owns it. Genuinely separate servers
+still work as long as the usernames differ. The tradeoff is explicit: a real
+second server that reuses a username now needs the row handled by an owner, which
+is a rare, visible, recoverable case — whereas the silent duplicate was invisible
+and cost a user their whole history. The tests that asserted the old
+"two tenants" behaviour were updated rather than deleted, so the reversal is
+recorded where the rule lives.
+
+### Data repair
+Deleted the empty duplicate (`id=2`) and its orphaned `listenbrainz_user_config`
+row after asserting it owned zero annotations and zero offers. The owner tenant
+kept `https://navidrome.hui-family.org`. Stale `discovery_state` error cleared.
+Verified afterwards: `select_seeds(user 1)` returns 20 seeds (one per artist,
+capped) and `select_seeds(<unknown user>)` still returns 0 — the guard against
+empty history is intact, it just has history to work with now.
+
+### Notes
+- `discovery_state` is a **singleton** row, not per-user. With multi-user auth the
+  UI therefore shows whichever user refreshed last, and one user's failure can
+  appear on another's page. Pre-existing; worth making per-user (or keyed by
+  `user_id`) before more than one person uses Discover.
+- 757 tests passing (10 new for the login guard).
+
+## 2026-11-27 — Music requests, Phase 1: the catalog
+
+The read-only half of "Seerr for music": a user can now search MusicBrainz, browse
+an artist's discography, and see — per card — whether the album is already in the
+library and whether someone has already requested it. Nothing writes to Lidarr
+yet (that is Phase 2).
+
+### The decision that made this viable
+Availability is keyed on the **release-group MBID**, never on a title. Lidarr's
+title lookup returns the wrong album for compilations (a "Greatest Hits" request
+added a different artist's) and fails outright for non-Latin titles. But this
+library only carried a release-group MBID for 36.8% of albums — the rest were
+invisible to an MBID-keyed catalog.
+
+The fix costs **zero MusicBrainz calls**: Lidarr already resolved a release group
+for every album it tracks and stores it as `foreignAlbumId`. Folding `artist|title`
+on both sides and copying ids where the key maps to exactly one release group
+resolved **1,210 of 1,524 matchable untagged albums (79.4%)**, lifting coverage
+36.8% → 70.2%. Twenty sampled copies were validated against MusicBrainz: 18 exact,
+1 edition variant, 1 artist-credit variant (`Pharrell` vs `Pharrell Williams`),
+**zero wrong release groups**.
+
+### Decisions
+- **Backfill is a separate job** (`scripts/backfill_mbids.py`), not part of the
+  library sync. It is a bulk copy plus a ~400-call MusicBrainz tail; a sync should
+  not block on 15 minutes of upstream calls.
+- **`mbid_checked_at` distinguishes "never looked" from "looked, found nothing."**
+  Without it every re-run re-queries the ~800 albums that genuinely have no
+  release group. It is also how the job resumes and how the tail tier records the
+  structural floor (716 single-track rips, 135 `[Unknown Album]` tags).
+- **Name matching is a second ownership tier, not a fallback to be avoided.** It
+  needs no MBID, so an untagged rip still answers "probably in your library"
+  (`owned_via: "name"`) instead of offering a duplicate request.
+- **Ambiguity is skipped, never guessed.** A folded key mapping to two release
+  groups is the Greatest-Hits collision; those rows go to the tail instead.
+
+### Traps encoded in the code (each a measured failure, not a hypothetical)
+- `albums.year` was **NULL for all 3,626 albums** — the Subsonic album object has
+  no `year`. `maxYear` from Navidrome's native API is the only usable date, and it
+  is now captured. A rule reading `year` would have silently disabled its own
+  date check.
+- **Year and track count never veto a match.** Run DMC's *Raising Hell* has
+  `maxYear` 1999 against a 1986 release group (a reissue); Notorious B.I.G.'s
+  *Doing It Real Big* has 4 local tracks against 14 (a partial rip). Both are
+  correct matches that strict gating rejected.
+- **`싸다9` → `9`** if you de-accent with NFKD and forget to recompose: NFKD splits
+  Hangul syllables into jamo, which fall outside every CJK range. Recomposing with
+  NFC keeps the glyphs.
+- **CJK queries need a different shape:** `releasegroup:"화양연화 pt.1"` returns
+  503; `releasegroup:(화양연화 pt 1)` works. `normalize_query` rewrites it.
+- **`release-group` browse takes one `type` per call** — repeating the parameter
+  returns 503.
+- A release group's localised titles are *release* titles (`싸다9` has one titled
+  `PSY 9th`). Harvested into `album_aliases` on first detail view, so the name a
+  user remembers resolves locally without an upstream call.
+
+### Verification (real data, not mocks)
+- **747 tests passing** (196 new).
+- Live MusicBrainz: search (`Random Access Memories`, 7,506 count), release-group
+  detail, artist search and album browse all returned real payloads through the
+  new client, with the 1 req/s limiter.
+- Oracle tier end-to-end on a scratch DB with real Lidarr-shaped rows: exact match
+  → `high`, `Hysteria (Deluxe Edition)` → `high`, two *Greatest Hits* → skipped as
+  ambiguous, `八度空间` → left for the tail.
+
+### Known limitation
+Search results are presented in MusicBrainz relevance order. Ties at score 100 are
+not re-ranked by popularity, so a user searching "Random Access Memories" sees two
+cover versions before Daft Punk's. Worth a ListenBrainz-popularity re-rank once the
+rails have cache warmed.
+
+### Deployed and run against production (same day)
+Rebuilt the container from `77441dd` and ran the backfill in place. The migration
+added the five `albums` columns and both new tables on the live DB without incident
+(backup at `~/localsync-db-backup-20261127-201148.db`).
+
+| tier | albums resolved | MusicBrainz calls |
+|---|---|---|
+| Navidrome tags | 1,322 | 0 |
+| Lidarr oracle | 1,030 (17 ambiguous skipped, 758 unmatched) | 0 |
+| MusicBrainz tail | 42 (39 high, 3 medium) | ~600, 178 artists |
+| **total** | **2,394 of 3,127 = 76.6 %** | |
+
+The tail's 471 `skipped_singles` and 168 `unmatched` are the structural floor
+predicted in Phase 0. `never_checked` is now 0, so re-runs are no-ops unless
+`--retry-failed` is passed.
+
+**Live ownership verified** against the real library: `Hot Space` (Queen),
+`(What's the Story) Morning Glory?` (Oasis), `Good Girl Gone Bad` (Rihanna) and
+`Hysteria` (Def Leppard) all report `owned: true, owned_via: "mbid"`, while
+`Good Girl Gone Bad Live` and `Good Girl Gone Bad: The Remixes` correctly report
+not-owned. App health held at 2–3 ms throughout the backfill's writes, and
+`/api/catalog/*` answers 401 unauthenticated while unknown paths answer 404.
+
+### Gap found in production (pre-existing, not caused by this work)
+The `albums` table holds 3,127 rows but Navidrome reports 3,626 albums: Subsonic's
+`getAlbumList2` omits ~499 albums that the native API knows about. Those albums are
+invisible to the whole app (playlists too), and since `full_sync` prunes anything
+Subsonic did not return, inserting them from the native pass would be undone on the
+next sync. Ownership therefore cannot report 14 % of the library — worth
+root-causing separately (likely albums whose files are missing, or a music-folder
+visibility difference) rather than papered over here.
+
+
 ## 2026-11-27 — Multi-user support
 
 Household members now get their own playlists, from their own listening history.
