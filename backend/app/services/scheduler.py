@@ -23,22 +23,26 @@ from app.services.lb_cache import (
     put_similar,
 )
 from app.services.resolver import resolve_entries
+from app.services.similarity import (
+    entry_from_similar as _entry_from_similar,
+    lb_similar_for_track as _lb_similar_for_track,
+    resolve_via_search as _resolve_via_search,
+)
 from app.services.curation import (
     MIN_PLAYLIST_TRACKS,
     aging_penalty,
     diversify,
     normalize_scores,
+    passes_strictness as _passes_strictness,
     seeded_rng,
 )
 from app.services.mixes import DEFAULT_MIX, MIX_SPECS, select_mix
-from app.routers.playlists import _passes_strictness
 
 logger = logging.getLogger(__name__)
 
 # ListenBrainz tuning. The API budget is 30 requests/window at ~1 req/sec, so
 # seeds are capped and every response is cached before it is reused.
 LB_SEED_LIMIT = 20            # Labs similar-recordings calls per run
-LB_SEARCH_FALLBACK_CAP = 10   # Navidrome search3 calls for unresolved entries
 MIN_LB_LISTENS = 10           # below this, LB history is too thin to trust alone
 LB_RECENCY_DAYS = 7           # listening-history window
 LB_CANDIDATE_TARGET = 30      # enough history candidates to fill the 60% side
@@ -657,15 +661,10 @@ async def _publish_playlist(
 
 
 # ─── ListenBrainz candidate gathering ───────────────────────────────────────
-
-def _entry_from_similar(row: dict) -> dict | None:
-    """Normalize a Labs similar-recordings row into a resolver entry."""
-    artist = (row.get("artist_credit_name") or row.get("artist_name") or "").strip()
-    title = (row.get("recording_name") or row.get("track_name") or "").strip()
-    mbid = (row.get("recording_mbid") or "").strip() or None
-    if not mbid and not (artist and title):
-        return None
-    return {"artist": artist, "title": title, "recording_mbid": mbid}
+# The seed-similarity primitives live in services/similarity.py: the playlists
+# router needs them too, and a router must not import this module (it owns the
+# APScheduler job registry). Imported under the old private names so the call
+# sites below and their tests keep working.
 
 
 async def _gather_lb_candidates(db: Session, client: NavidromeClient,
@@ -742,65 +741,6 @@ async def _gather_lb_candidates(db: Session, client: NavidromeClient,
         return []
     finally:
         await lb.close()
-
-
-async def _resolve_via_search(client: NavidromeClient, unresolved, cap: int = LB_SEARCH_FALLBACK_CAP) -> list[str]:
-    """Last resort: ask Navidrome to search for entries nothing else matched.
-
-    Capped because each call hits Navidrome, and MBID-only entries (no names)
-    have nothing to search on anyway.
-    """
-    found: list[str] = []
-    for entry in unresolved[:cap]:
-        artist = (entry.get("artist") or "").strip()
-        title = (entry.get("title") or "").strip()
-        if not artist or not title:
-            continue
-        try:
-            result = await client.search(
-                f"{artist} {title}", artist_count=0, album_count=0, song_count=1,
-            )
-            songs = (result or {}).get("searchResult3", {}).get("song", [])
-            if songs:
-                found.append(songs[0]["id"])
-        except Exception as e:
-            logger.debug("search fallback failed for '%s - %s': %s", artist, title, e)
-    return found
-
-
-async def _lb_similar_for_track(
-    db: Session,
-    lb: ListenBrainzClient,
-    client: NavidromeClient,
-    song_id: str,
-    limit: int = 20,
-) -> list[str]:
-    """ListenBrainz similar tracks for one local track, resolved to Navidrome ids.
-
-    Requires the track's recording MBID from the local index (captured at sync
-    time), so this costs one Labs call at most — cached for 7 days.
-    """
-    row = db.query(Track).filter(Track.id == song_id).first()
-    mbid = (getattr(row, "recording_mbid", None) or "").strip() if row else ""
-    if not mbid:
-        return []
-
-    try:
-        rows = get_cached_similar(db, mbid)
-        if rows is None:
-            rows = await lb.get_similar_recordings(mbid)
-            put_similar(db, mbid, rows)
-    except Exception as e:
-        logger.warning("ListenBrainz similarity failed for track %s: %s", song_id, e)
-        return []
-
-    entries = [entry for entry in (_entry_from_similar(r) for r in rows) if entry]
-    if not entries:
-        return []
-
-    ids, unresolved = resolve_entries(db, entries)
-    ids.extend(await _resolve_via_search(client, unresolved))
-    return list(dict.fromkeys(ids))[:limit]
 
 
 # ─── Job Functions ───────────────────────────────────────────────────────────

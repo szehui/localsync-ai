@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import app.services.scheduler as scheduler
+import app.services.similarity as similarity
 from app.models.database import (
     GeneratedPlaylist,
     LastfmUserConfig,
@@ -105,11 +106,11 @@ class TestLbSimilarForTrack:
         lb = MagicMock()
         lb.get_similar_recordings = AsyncMock()
         monkeypatch.setattr(
-            scheduler, "get_cached_similar",
+            similarity, "get_cached_similar",
             lambda d, m: [{"recording_mbid": "sim1", "recording_name": "S",
                            "artist_credit_name": "A"}],
         )
-        monkeypatch.setattr(scheduler, "resolve_entries", lambda d, e: (["nav1"], []))
+        monkeypatch.setattr(similarity, "resolve_entries", lambda d, e: (["nav1"], []))
 
         out = await scheduler._lb_similar_for_track(self._db("mbid-1"), lb, MagicMock(), "s1")
 
@@ -125,9 +126,9 @@ class TestLbSimilarForTrack:
         client = MagicMock()
         client.search = AsyncMock(return_value={"searchResult3": {"song": []}})
         stored = []
-        monkeypatch.setattr(scheduler, "get_cached_similar", lambda d, m: None)
-        monkeypatch.setattr(scheduler, "put_similar", lambda d, m, p: stored.append((m, p)))
-        monkeypatch.setattr(scheduler, "resolve_entries", lambda d, e: (["nav1"], []))
+        monkeypatch.setattr(similarity, "get_cached_similar", lambda d, m: None)
+        monkeypatch.setattr(similarity, "put_similar", lambda d, m, p: stored.append((m, p)))
+        monkeypatch.setattr(similarity, "resolve_entries", lambda d, e: (["nav1"], []))
 
         await scheduler._lb_similar_for_track(self._db("mbid-1"), lb, client, "s1")
 
@@ -137,7 +138,7 @@ class TestLbSimilarForTrack:
     async def test_labs_error_degrades_to_empty(self, monkeypatch):
         lb = MagicMock()
         lb.get_similar_recordings = AsyncMock(side_effect=RuntimeError("boom"))
-        monkeypatch.setattr(scheduler, "get_cached_similar", lambda d, m: None)
+        monkeypatch.setattr(similarity, "get_cached_similar", lambda d, m: None)
 
         out = await scheduler._lb_similar_for_track(self._db("mbid-1"), lb, MagicMock(), "s1")
 
@@ -147,12 +148,12 @@ class TestLbSimilarForTrack:
     async def test_respects_limit(self, monkeypatch):
         lb = MagicMock()
         monkeypatch.setattr(
-            scheduler, "get_cached_similar",
+            similarity, "get_cached_similar",
             lambda d, m: [{"recording_mbid": f"s{i}", "recording_name": f"T{i}",
                            "artist_credit_name": "A"} for i in range(50)],
         )
         monkeypatch.setattr(
-            scheduler, "resolve_entries",
+            similarity, "resolve_entries",
             lambda d, e: ([f"nav{i}" for i in range(50)], []),
         )
 
@@ -244,6 +245,8 @@ class TestThinHistoryBootstrap:
             AsyncMock(return_value=[{"artist": "x", "title": "y", "recording_mbid": "m"}]),
         )
         # Only 3 history tracks — well under the 30 needed for a full mix.
+        # This patches the scheduler's own resolve step (its candidates are
+        # resolved there, not inside services/similarity.py).
         monkeypatch.setattr(
             scheduler, "resolve_entries", lambda d, e: (["lb0", "lb1", "lb2"], []),
         )

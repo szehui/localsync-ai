@@ -100,6 +100,52 @@ class PlaylistFromPlaylistRequest(BaseModel):
     per_seed_track: int = 5  # similar songs to pull per seed track
 
 
+class PlaylistBuildRequest(BaseModel):
+    """A criteria build: the chat-facing shape of "make me a playlist like X".
+
+    Every filter is optional; an empty body means "anything in the library".
+    Seeds and criteria compose — seeds supply the similarity source, the filters
+    then narrow what comes back, because filtering before resolution would spend
+    Labs calls on recordings the library does not own.
+    """
+
+    name: str
+    size: int = 20
+    genres: Optional[list[str]] = None
+    year_min: Optional[int] = None
+    year_max: Optional[int] = None
+    # known = >=5 plays, lightly_known = 1-4, deep = unplayed by an artist you
+    # already play, any = no constraint. Play counts are the caller's own.
+    familiarity: Optional[str] = None
+    unplayed_only: bool = False
+    exclude_played_last_days: Optional[int] = None
+    seed_tracks: Optional[list[str]] = None       # local (Navidrome) song ids
+    seed_playlist: Optional[str] = None           # Navidrome playlist id
+    similarity: str = "auto"                      # auto | listenbrainz | navidrome | lastfm
+    diversity: str = "medium"                     # low | medium | high
+    strictness: int = 3                           # 1-5; only applied when seeded
+    duration_min: Optional[int] = None            # per-track seconds
+    duration_max: Optional[int] = None            # total playlist seconds
+
+
+class PlaylistBuildResponse(BaseModel):
+    """A preview. Nothing is written to Navidrome or the local playlist table.
+
+    ``build_id`` is a checksum of the normalised spec, not a stored handle: the
+    preview is reproducible from the spec, so publishing takes the returned
+    ``track_ids`` rather than a server-side build row. That keeps the endpoint
+    stateless and avoids a table whose only purpose would be caching previews.
+    """
+
+    name: str
+    tracks: list[TrackResponse]
+    track_count: int
+    build_id: str
+    source_used: str
+    pool_size: int = 0
+    warnings: list[str] = []
+
+
 class PlaylistDetailResponse(BaseModel):
     id: int
     name: str

@@ -4,6 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.models.database import get_db, Track, GeneratedPlaylist
 from app.models.schemas import (
+    PlaylistBuildRequest,
+    PlaylistBuildResponse,
     PlaylistGenerateRequest,
     PlaylistGenerateResponse,
     PlaylistPushRequest,
@@ -13,6 +15,10 @@ from app.models.schemas import (
     TrackResponse,
 )
 from app.routers.auth import get_navidrome_client, get_current_user
+from app.services.curation import passes_strictness
+from app.services.lastfm import LastfmClient
+from app.services.playlist_build import build_playlist
+from app.services.users import get_lastfm_config
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -103,14 +109,26 @@ async def push_playlist(
     request: PlaylistPushRequest,
     db: Session = Depends(get_db),
     client=Depends(get_navidrome_client),
+    user: dict = Depends(get_current_user),
 ):
-    """Push a playlist to Navidrome (create new or update existing)."""
+    """Push a playlist to Navidrome (create new or update existing).
+
+    Always leaves a local ``generated_playlists`` row behind, including for a
+    brand-new name. Curation's aging penalty, the repeat cooldown and the dated
+    playlist pruner all read that table; a playlist that exists only in Navidrome
+    is invisible to them, so the next scheduled run cheerfully repeats it.
+    """
     if client is None:
         raise HTTPException(status_code=400, detail="Not connected to Navidrome")
+    if not request.track_ids:
+        raise HTTPException(status_code=400, detail="Refusing to push an empty playlist")
 
-    # Check if playlist with this name already exists
+    owner_id = user["id"]
+    # Scoped to the owner: two household members may both have a playlist called
+    # "Rainy Sunday", and each one lives in their own Navidrome account.
     existing = db.query(GeneratedPlaylist).filter(
-        GeneratedPlaylist.name == request.name
+        GeneratedPlaylist.name == request.name,
+        GeneratedPlaylist.owner_id == owner_id,
     ).first()
 
     try:
@@ -127,12 +145,21 @@ async def push_playlist(
             result = await client.create_playlist(request.name, request.track_ids)
             playlist_id = result.get("playlist", {}).get("id", "")
 
-        # Update local record
+        # Update or create the local record.
         if existing:
             existing.navidrome_playlist_id = playlist_id
             existing.track_ids = json.dumps(request.track_ids)
             existing.track_count = len(request.track_ids)
-            db.commit()
+        else:
+            db.add(GeneratedPlaylist(
+                owner_id=owner_id,
+                name=request.name,
+                navidrome_playlist_id=playlist_id,
+                track_ids=json.dumps(request.track_ids),
+                track_count=len(request.track_ids),
+                strictness=3,
+            ))
+        db.commit()
 
         return PlaylistPushResponse(
             playlist_id=playlist_id,
@@ -140,7 +167,54 @@ async def push_playlist(
             track_count=len(request.track_ids),
         )
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=502, detail=f"Navidrome playlist error: {e}")
+
+
+@router.post("/build", response_model=PlaylistBuildResponse)
+async def build_playlist_endpoint(
+    request: PlaylistBuildRequest,
+    db: Session = Depends(get_db),
+    client=Depends(get_navidrome_client),
+    user: dict = Depends(get_current_user),
+):
+    """Preview a playlist from criteria and/or seed tracks. Writes nothing.
+
+    Chat turns English into this request; the engine picks the tracks. Publish
+    the result with ``POST /api/playlists/push`` using the returned track ids.
+    """
+    if client is None:
+        raise HTTPException(status_code=400, detail="Not connected to Navidrome")
+
+    lastfm_cfg = get_lastfm_config(db, user["id"])
+    lastfm_client = (
+        LastfmClient(lastfm_cfg.api_key, lastfm_cfg.username) if lastfm_cfg else None
+    )
+    try:
+        result = await build_playlist(
+            db, user["id"], request, client, lastfm_client=lastfm_client,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        if lastfm_client is not None:
+            await lastfm_client.close()
+
+    if not result.tracks:
+        raise HTTPException(
+            status_code=404,
+            detail="; ".join(result.warnings) or "nothing matched the request",
+        )
+
+    return PlaylistBuildResponse(
+        name=result.name,
+        tracks=[TrackResponse.model_validate(t) for t in result.tracks],
+        track_count=len(result.tracks),
+        build_id=result.build_id,
+        source_used=result.source_used,
+        pool_size=result.pool_size,
+        warnings=result.warnings,
+    )
 
 
 @router.get("/")
@@ -311,33 +385,6 @@ async def generate_from_playlist(
     )
 
 
-def _passes_strictness(track: Track, seed: Track, strictness: int) -> bool:
-    """Filter tracks based on strictness level (1=loose, 5=strict)."""
-    if strictness <= 1:
-        return True  # No filtering
-    if strictness >= 5:
-        # Strict: same artist AND same genre
-        return bool(
-            track.artist_id == seed.artist_id
-            and track.genre
-            and seed.genre
-            and track.genre.lower() == seed.genre.lower()
-        )
-    if strictness >= 4:
-        # High: same genre
-        return bool(
-            track.genre
-            and seed.genre
-            and track.genre.lower() == seed.genre.lower()
-        )
-    if strictness >= 3:
-        # Medium: same artist OR same genre
-        same_artist = track.artist_id == seed.artist_id
-        same_genre = (
-            track.genre
-            and seed.genre
-            and track.genre.lower() == seed.genre.lower()
-        )
-        return bool(same_artist or same_genre)
-    # Low (2): same artist OR same album
-    return bool(track.artist_id == seed.artist_id or track.album_id == seed.album_id)
+# The predicate lives in services/curation.py now. Alias kept because the
+# playlist tests still import the old private name from this module.
+_passes_strictness = passes_strictness
