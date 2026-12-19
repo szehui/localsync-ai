@@ -22,6 +22,11 @@ if "sqlite" in settings.database_url:
         # this pragma is set per-connection.
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # Wait briefly for a concurrent writer instead of failing instantly
+        # with "database is locked". Background jobs (the periodic library
+        # sync, the request reconciler) and request handlers share this file,
+        # and SQLite's default busy timeout is zero.
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 

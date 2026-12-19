@@ -12,7 +12,12 @@ from app.routers import youtube_import, discovery, catalog
 from app.routers import requests as requests_router
 from app.routers import notifications, blocklist
 from app.config import settings
-from app.services.scheduler import init_scheduler, add_trigger_job, add_request_sync_job
+from app.services.scheduler import (
+    init_scheduler,
+    add_trigger_job,
+    add_request_sync_job,
+    add_library_sync_job,
+)
 from app.services.lidarr import LidarrService
 
 logging.basicConfig(level=logging.INFO)
@@ -72,6 +77,14 @@ async def lifespan(app: FastAPI):
         add_request_sync_job()
     except Exception as exc:  # noqa: BLE001 - a bad reconciler must not stop startup
         logger.warning("Could not schedule the request reconciler: %s", exc)
+
+    # Keep play counts and last-played timestamps fresh. Without this the only
+    # sync triggers were login and POST /api/auth/sync, so a logged-in user's
+    # annotations went stale and every play-based feature read old data.
+    try:
+        add_library_sync_job()
+    except Exception as exc:  # noqa: BLE001 - a bad syncer must not stop startup
+        logger.warning("Could not schedule the library sync: %s", exc)
 
     # Try to restore Lidarr connection from saved config
     from app.models.database import LidarrConfig

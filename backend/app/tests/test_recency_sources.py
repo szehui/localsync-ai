@@ -222,6 +222,56 @@ class TestLastfmFallback:
         assert len(pushed[0]) == 25
 
 
+class TestLocalPlayHistory:
+    @pytest.mark.asyncio
+    async def test_local_plays_seed_the_mix_without_listenbrainz(self, monkeypatch, trigger):
+        """A play the library sync recorded must steer the mix even when
+        ListenBrainz has no usable listen for it (unlinked, unscrobbled, or no
+        recording MBID — the Cantopop plays were all three)."""
+        pushed = []
+        client = _make_client(pushed)
+        db = _make_db(trigger, lb_configured=False, lastfm_configured=False)
+
+        monkeypatch.setattr(scheduler, "SessionLocal", lambda: db)
+        monkeypatch.setattr(scheduler, "build_client", lambda db, uid: client)
+        monkeypatch.setattr(scheduler, "_get_cooldown_track_ids", lambda *a, **k: set())
+        monkeypatch.setattr(
+            scheduler, "_gather_local_play_similarity",
+            AsyncMock(return_value={"navidrome": ["loc1", "loc2"]}),
+        )
+
+        await scheduler.run_recency_trigger(1)
+
+        assert pushed, "no playlist pushed"
+        assert {"loc1", "loc2"} <= set(pushed[0]), "local play neighbours were dropped"
+
+    @pytest.mark.asyncio
+    async def test_local_play_pools_keep_their_source_label(self, monkeypatch, trigger):
+        """Pools stay split so the 60/40 LB/Navidrome history blend still applies."""
+        pushed = []
+        client = _make_client(pushed)
+        db = _make_db(trigger, lb_configured=True, lastfm_configured=False)
+
+        monkeypatch.setattr(scheduler, "SessionLocal", lambda: db)
+        monkeypatch.setattr(scheduler, "build_client", lambda db, uid: client)
+        monkeypatch.setattr(scheduler, "_get_cooldown_track_ids", lambda *a, **k: set())
+        monkeypatch.setattr(
+            scheduler, "_gather_lb_candidates",
+            AsyncMock(return_value=[{"artist": "", "title": "", "recording_mbid": "m1"}]),
+        )
+        monkeypatch.setattr(scheduler, "resolve_entries", lambda d, e: (["lb1"], []))
+        monkeypatch.setattr(
+            scheduler, "_gather_local_play_similarity",
+            AsyncMock(return_value={"listenbrainz": ["loc_lb"], "navidrome": ["loc_nav"]}),
+        )
+
+        await scheduler.run_recency_trigger(1)
+
+        ids = set(pushed[0])
+        assert {"lb1", "loc_lb"} <= ids, "local LB-sourced neighbours missing"
+        assert "loc_nav" in ids, "local Navidrome-sourced neighbours missing"
+
+
 class TestGatherCandidates:
     @pytest.mark.asyncio
     async def test_returns_empty_when_not_configured(self):

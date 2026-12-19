@@ -50,12 +50,14 @@ class SimilarResult:
 
     ``source`` is what worked, so a caller can be honest with the user instead
     of claiming ListenBrainz quality when the fallback ran. On a mixed run it is
-    the rung that contributed the most ids.
+    the rung that contributed the most ids. ``ids_by_source`` keeps the same
+    ids split per rung, for callers that feed each rung into a separate pool.
     """
 
     ids: list[str] = field(default_factory=list)
     source: str = "none"
     per_source: dict[str, int] = field(default_factory=dict)
+    ids_by_source: dict[str, list[str]] = field(default_factory=dict)
 
 
 # ── ListenBrainz ─────────────────────────────────────────────────────────────
@@ -215,6 +217,7 @@ async def similar_track_ids(
         owns_lb = lb
 
     counts: dict[str, int] = {}
+    ids_by_source: dict[str, list[str]] = {}
     collected: list[str] = []
     seen: set[str] = set(seeds)
 
@@ -225,6 +228,7 @@ async def similar_track_ids(
                 continue
             seen.add(sid)
             collected.append(sid)
+            ids_by_source.setdefault(label, []).append(sid)
             added += 1
         if added:
             counts[label] = counts.get(label, 0) + added
@@ -262,11 +266,13 @@ async def similar_track_ids(
             await owns_lb.close()
 
     if not counts:
-        return SimilarResult(ids=collected, source="none", per_source={})
+        return SimilarResult(ids=collected, source="none", per_source={},
+                             ids_by_source=ids_by_source)
 
     winner = max(counts, key=lambda k: counts[k])
     logger.info(
         "Similarity: %d seed(s) -> %d track(s) (%s)", len(seeds), len(collected),
         ", ".join(f"{k}={v}" for k, v in sorted(counts.items())),
     )
-    return SimilarResult(ids=collected, source=winner, per_source=counts)
+    return SimilarResult(ids=collected, source=winner, per_source=counts,
+                         ids_by_source=ids_by_source)

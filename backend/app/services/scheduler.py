@@ -43,9 +43,18 @@ logger = logging.getLogger(__name__)
 # ListenBrainz tuning. The API budget is 30 requests/window at ~1 req/sec, so
 # seeds are capped and every response is cached before it is reused.
 LB_SEED_LIMIT = 20            # Labs similar-recordings calls per run
+LB_SEED_ROWS = 20             # neighbour rows kept per recent seed
+LB_RECOMMENDATION_LIMIT = 400 # capped CF rows (cache holds 1,000; they drown seeds)
 MIN_LB_LISTENS = 10           # below this, LB history is too thin to trust alone
 LB_RECENCY_DAYS = 7           # listening-history window
 LB_CANDIDATE_TARGET = 30      # enough history candidates to fill the 60% side
+
+# Local play history: reads the TrackAnnotation rows the library sync keeps
+# current, so a play seeds the mix even when ListenBrainz never saw a usable
+# listen for it.
+LOCAL_PLAY_WINDOW_DAYS = 7
+LOCAL_PLAY_SEED_LIMIT = 10    # recent plays used as seeds per run
+LOCAL_PLAY_SIMILAR_LIMIT = 20 # neighbours kept per local-play seed
 
 # Reference to the global scheduler instance (set from main.py)
 _scheduler = None
@@ -667,14 +676,55 @@ async def _publish_playlist(
 # sites below and their tests keep working.
 
 
+def _sample_across_window(items: list, limit: int) -> list:
+    """Pick up to `limit` items spread evenly across a newest-first list.
+
+    A week of listens is dominated by the last session: the first 20 entries
+    can all come from one afternoon. Striding across the whole list means an
+    album played four days ago still gets a seed instead of being crowded out.
+    """
+    if limit <= 0 or len(items) <= limit:
+        return list(items)
+    step = len(items) / limit
+    return [items[int(i * step)] for i in range(limit)]
+
+
+def _spread_recent_seeds(listens: list[dict], limit: int = LB_SEED_LIMIT) -> list[dict]:
+    """Distinct recent listens that carry a recording MBID, sampled across the window.
+
+    A listen without an MBID cannot use Labs similarity, and repeat spins of the
+    same recording share one Labs result (cached by MBID), so both collapse.
+    """
+    seen: set[str] = set()
+    eligible: list[dict] = []
+    for listen in listens:
+        mbid = (listen.get("recording_mbid") or "").strip()
+        if not mbid or mbid in seen:
+            continue
+        seen.add(mbid)
+        eligible.append(listen)
+    return _sample_across_window(eligible, limit)
+
+
 async def _gather_lb_candidates(db: Session, client: NavidromeClient,
                                 user_id: int) -> list[dict]:
-    """Collect ListenBrainz-derived candidate entries, cheapest source first.
+    """Collect ListenBrainz candidate entries from both time scales.
 
-    Order matters for the rate limit:
-      1. CF recommendations — one call for the whole listening profile, 24h cache
-      2. Labs similar-recordings per recent seed — one call each, 7d cache,
-         only while short of the candidate target
+    Recent listens and the collaborative-filtering profile answer different
+    questions, and each gets its own budget:
+
+      1. Labs similar-recordings per recent listen — one call each, 7d cache,
+         sampled across the whole listening window, capped at LB_SEED_LIMIT
+         seeds. Returned first, so callers that seed Navidrome similarity from
+         the top of the list use this week's listening.
+      2. CF recommendations — one call for the whole profile, 24h cache,
+         capped at LB_RECOMMENDATION_LIMIT rows. These are a long-term profile
+         ListenBrainz recomputes weekly; they cannot say what was played this
+         week.
+
+    The earlier order appended all 1,000 CF rows first and then broke the seed
+    loop on `len(entries) >= LB_CANDIDATE_TARGET`, so production logged
+    `0 seed(s)` on every run and recent listening could never move the mix.
 
     Recommendations carry only MBIDs; Labs rows carry names, so those can also
     resolve through the text index. Returns [] when ListenBrainz is
@@ -691,7 +741,9 @@ async def _gather_lb_candidates(db: Session, client: NavidromeClient,
 
     lb = ListenBrainzClient(cfg.user_token, cfg.username)
     try:
-        listens = await lb.get_recent_listens(days=LB_RECENCY_DAYS, count=200)
+        # 1000 is the API's per-request max and costs the same one call, so the
+        # whole week fits and the spread sampler sees every listen in it.
+        listens = await lb.get_recent_listens(days=LB_RECENCY_DAYS, count=1000)
         if not listens:
             logger.info("ListenBrainz: no listens in the last %d days — falling back", LB_RECENCY_DAYS)
             return []
@@ -703,37 +755,43 @@ async def _gather_lb_candidates(db: Session, client: NavidromeClient,
 
         entries: list[dict] = []
 
-        recs = get_cached_recommendations(db, user_id)
-        if recs is None:
-            recs = await lb.get_recommendations()
-            put_recommendations(db, user_id, recs)
-        for rec in recs:
-            mbid = (rec.get("recording_mbid") or "").strip()
-            if mbid:
-                # No names available here; MBID-only entries resolve via the index.
-                entries.append({"artist": "", "title": "", "recording_mbid": mbid})
-
+        # 1. Recent listens → Labs neighbours, sampled across the window.
+        seeds = _spread_recent_seeds(listens, LB_SEED_LIMIT)
         seeds_used = 0
-        for seed in listens:
-            if len(entries) >= LB_CANDIDATE_TARGET or seeds_used >= LB_SEED_LIMIT:
-                break
-            mbid = seed.get("recording_mbid")
-            if not mbid:
-                continue
+        seed_entries = 0
+        for seed in seeds:
+            mbid = seed["recording_mbid"]
             similar = get_cached_similar(db, mbid)
             if similar is None:
                 similar = await lb.get_similar_recordings(mbid)
                 put_similar(db, mbid, similar)
             seeds_used += 1
-            for row in similar:
+            for row in similar[:LB_SEED_ROWS]:
                 entry = _entry_from_similar(row)
                 if entry:
                     entries.append(entry)
+                    seed_entries += 1
+
+        # 2. CF recommendations, capped so they cannot bury the recent seeds.
+        recs = get_cached_recommendations(db, user_id)
+        if recs is None:
+            recs = await lb.get_recommendations()
+            put_recommendations(db, user_id, recs)
+        rec_entries = 0
+        for rec in recs:
+            if rec_entries >= LB_RECOMMENDATION_LIMIT:
+                break
+            mbid = (rec.get("recording_mbid") or "").strip()
+            if mbid:
+                # No names available here; MBID-only entries resolve via the index.
+                entries.append({"artist": "", "title": "", "recording_mbid": mbid})
+                rec_entries += 1
 
         logger.info(
-            "ListenBrainz: %d candidate(s) from %d recommendation(s) + %d seed(s) "
-            "(of %d listens)",
-            len(entries), len(recs), seeds_used, len(listens),
+            "ListenBrainz: %d candidate(s) — %d from %d recent seed(s) "
+            "(%d listens, %d with MBID) + %d CF recommendation(s)",
+            len(entries), seed_entries, seeds_used, len(listens), len(seeds),
+            rec_entries,
         )
         return entries
     except Exception as e:
@@ -741,6 +799,61 @@ async def _gather_lb_candidates(db: Session, client: NavidromeClient,
         return []
     finally:
         await lb.close()
+
+
+def _local_play_seeds(db: Session, user_id: int,
+                      limit: int = LOCAL_PLAY_SEED_LIMIT) -> list[str]:
+    """Track ids this user actually played recently, across the recency window.
+
+    TrackAnnotation holds the play counts / last_played_at the library sync
+    copies from Navidrome, so a play seeds the mix even when ListenBrainz
+    never saw a usable listen for it (no linked account, no scrobble, or a
+    listen lacking a recording MBID). Sampled across the window the same way
+    recent listens are, so one long session cannot fill the seed budget.
+    """
+    from app.models.database import TrackAnnotation
+
+    cutoff = datetime.utcnow() - timedelta(days=LOCAL_PLAY_WINDOW_DAYS)
+    rows = (
+        db.query(TrackAnnotation.track_id)
+        .filter(
+            TrackAnnotation.user_id == user_id,
+            TrackAnnotation.last_played_at.isnot(None),
+            TrackAnnotation.last_played_at >= cutoff,
+        )
+        .order_by(TrackAnnotation.last_played_at.desc())
+        .all()
+    )
+    return _sample_across_window([row[0] for row in rows], limit)
+
+
+async def _gather_local_play_similarity(
+    db: Session,
+    client: NavidromeClient,
+    user_id: int,
+) -> dict[str, list[str]]:
+    """Neighbours of the user's recent local plays, split by similarity source.
+
+    Runs the same source ladder as the playlists router (`similar_track_ids`):
+    ListenBrainz Labs when the played track has a local recording MBID,
+    Navidrome ``getSimilarSongs2`` when it does not, Last.fm as the last
+    resort. Returning the pools separately keeps the recency blend's 60/40
+    ListenBrainz/Navidrome history split intact.
+    """
+    from app.services.similarity import similar_track_ids
+
+    seeds = _local_play_seeds(db, user_id)
+    if not seeds:
+        return {}
+    result = await similar_track_ids(
+        db, client, seeds, source="auto", limit_per_seed=LOCAL_PLAY_SIMILAR_LIMIT,
+    )
+    logger.info(
+        "Local plays: %d recent seed(s) -> %d similar track(s) (%s)",
+        len(seeds), len(result.ids),
+        ", ".join(f"{k}={v}" for k, v in sorted(result.per_source.items())) or "none",
+    )
+    return result.ids_by_source
 
 
 # ─── Job Functions ───────────────────────────────────────────────────────────
@@ -809,6 +922,23 @@ async def run_recency_trigger(trigger_id: int):
                     sid for sid in dict.fromkeys(similar_from_nav) if sid not in blocked
                 ]
 
+            # ── Local play history — works when ListenBrainz cannot see it ──
+            # A play recorded by the library sync must steer the mix even when
+            # ListenBrainz has no usable listen for it: no linked account, no
+            # scrobble, or a listen without a recording MBID (the Cantopop
+            # plays were all three). Each source pool stays separate so the
+            # blend's 60/40 history split still applies.
+            local_pools = await _gather_local_play_similarity(db, client, owner_id)
+            similar_from_lb.extend(
+                sid for sid in local_pools.get("listenbrainz", []) if sid not in blocked
+            )
+            similar_from_nav.extend(
+                sid for sid in local_pools.get("navidrome", []) if sid not in blocked
+            )
+            similar_from_lastfm.extend(
+                sid for sid in local_pools.get("lastfm", []) if sid not in blocked
+            )
+
             # ── Last.fm only when ListenBrainz produced nothing ──
             lastfm_cfg = None if similar_from_lb else get_lastfm_config(db, owner_id)
             if similar_from_lb:
@@ -870,11 +1000,12 @@ async def run_recency_trigger(trigger_id: int):
                 except Exception as e:
                     logger.warning(f"Last.fm fetch failed: {e}")
             else:
-                logger.info("Neither ListenBrainz nor Last.fm configured — using newest tracks only")
+                logger.info("Neither ListenBrainz nor Last.fm configured — local plays and newest tracks only")
 
             # Apply 2-day cooldown: exclude tracks already in recent same-named playlists
-            similar_from_nav = [sid for sid in similar_from_nav if sid not in blocked]
-            similar_from_lastfm = [sid for sid in similar_from_lastfm if sid not in blocked]
+            similar_from_lb = [sid for sid in dict.fromkeys(similar_from_lb) if sid not in blocked]
+            similar_from_nav = [sid for sid in dict.fromkeys(similar_from_nav) if sid not in blocked]
+            similar_from_lastfm = [sid for sid in dict.fromkeys(similar_from_lastfm) if sid not in blocked]
 
             # Recently added tracks (40% of playlist) with per-artist diversity
             newest_ids = []
@@ -1479,4 +1610,45 @@ def add_request_sync_job(minutes: int = REQUEST_SYNC_MINUTES) -> bool:
         max_instances=1,
     )
     logger.info("Request reconciler scheduled every %d minutes", minutes)
+    return True
+
+
+# ─── Periodic library sync ───────────────────────────────────────────────────
+
+# How often every tenant's library mirror is refreshed from Navidrome. Play
+# counts and last_played_at are only written by a sync, and previously the only
+# triggers were login and POST /api/auth/sync — so a logged-in user's
+# annotations could sit unchanged for days. Every 6 hours keeps heavy rotation,
+# library mixes and the recency trigger's local-play seeds current without
+# running anywhere near as often as the 5-minute request reconciler.
+LIBRARY_SYNC_HOURS = 6
+LIBRARY_SYNC_JOB_ID = "library-sync"
+
+
+def add_library_sync_job(hours: int = LIBRARY_SYNC_HOURS) -> bool:
+    """Register the recurring full library sync.
+
+    `coalesce` collapses missed runs into one, and `max_instances=1` stops a
+    slow sync from overlapping the next one. Returns False when the scheduler
+    is not running (tests, or a command that imports the app without starting
+    it), mirroring the request reconciler.
+    """
+    from app.services.library_sync import sync_all_users_job
+
+    try:
+        sched = _get_scheduler()
+    except RuntimeError:
+        logger.debug("Library sync job not registered: scheduler is not running")
+        return False
+
+    sched.add_job(
+        sync_all_users_job,
+        trigger="interval",
+        hours=hours,
+        id=LIBRARY_SYNC_JOB_ID,
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    logger.info("Library sync scheduled every %d hours", hours)
     return True

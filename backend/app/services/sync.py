@@ -10,6 +10,11 @@ from app.services.navidrome import NavidromeClient
 
 logger = logging.getLogger(__name__)
 
+# Commit the track/annotation writes every N albums instead of holding one
+# SQLite write transaction across all ~3,000 albums. Big enough to keep commit
+# overhead negligible, small enough that the write lock is never held long.
+SYNC_COMMIT_EVERY_ALBUMS = 25
+
 
 class SyncService:
     def __init__(self, client: NavidromeClient, user_id: int):
@@ -86,12 +91,17 @@ class SyncService:
             # 3. Sync tracks — iterate the albums Navidrome actually returned
             #    this run (not every album row in the DB, which may be stale).
             seen_track_ids: set = set()
+            local_mbids = _known_recording_mbids(db)
+            processed_albums = 0
             for album_id in sorted(seen_album_ids):
                 try:
                     album_detail = await self.client.get_album(album_id)
                     album = album_detail.get("album", {})
                     for song_data in album.get("song", []):
-                        db.merge(_build_track(song_data, album))
+                        db.merge(_build_track(
+                            song_data, album,
+                            fallback_mbid=local_mbids.get(song_data["id"]),
+                        ))
                         # TrackAnnotation FKs tracks.id; SQLAlchemy's unit of
                         # work sorts by table dependency, so the track insert
                         # lands first within the same flush.
@@ -101,6 +111,16 @@ class SyncService:
                 except Exception as e:
                     logger.warning(f"Failed to sync album {album_id}: {e}")
                     continue
+                processed_albums += 1
+                # Commit in batches: this loop touches ~30k rows and used to
+                # hold one SQLite write transaction for its whole duration.
+                # A background sync now runs every few hours, and a transaction
+                # that long blocks any concurrent write ("database is locked").
+                # Per-album commits would be 3,000 tiny transactions; every
+                # SYNC_COMMIT_EVERY_ALBUMS keeps the lock short without that
+                # churn.
+                if processed_albums % SYNC_COMMIT_EVERY_ALBUMS == 0:
+                    db.commit()
             db.commit()
             logger.info(f"Synced {stats['tracks']} tracks")
 
@@ -166,6 +186,7 @@ class SyncService:
             logger.info("Starting incremental sync...")
 
             # Get recently added albums
+            local_mbids = _known_recording_mbids(db)
             recent_albums = await self.client.get_album_list2(type_="newest", size=100)
             for album_data in recent_albums:
                 album_id = album_data["id"]
@@ -204,7 +225,10 @@ class SyncService:
                     songs = album_detail.get("album", {}).get("song", [])
                     inner_album = album_detail.get("album", {})
                     for song_data in songs:
-                        db.merge(_build_track(song_data, inner_album))
+                        db.merge(_build_track(
+                            song_data, inner_album,
+                            fallback_mbid=local_mbids.get(song_data["id"]),
+                        ))
                         db.merge(_annotation_from_song(self.user_id, song_data))
                         stats["tracks"] += 1
                 except Exception as e:
@@ -293,7 +317,23 @@ def _annotation_from_song(user_id: int, song_data: dict) -> TrackAnnotation:
     )
 
 
-def _build_track(song_data: dict, album: dict) -> Track:
+def _known_recording_mbids(db: Session) -> dict[str, str]:
+    """Recording MBIDs already stored locally, keyed by track id.
+
+    Loaded once per sync so the track loop can keep an offline backfill alive
+    without a SELECT per track. Only rows that have one are returned; the map
+    is a plain dict of strings so it stays valid across the batch commits.
+    """
+    rows = (
+        db.query(Track.id, Track.recording_mbid)
+        .filter(Track.recording_mbid.isnot(None))
+        .all()
+    )
+    return {track_id: mbid for track_id, mbid in rows if track_id and mbid}
+
+
+def _build_track(song_data: dict, album: dict,
+                 *, fallback_mbid: str | None = None) -> Track:
     """Build a Track from a Subsonic song dict.
 
     Single construction site for both full and incremental sync so the MBID /
@@ -302,6 +342,12 @@ def _build_track(song_data: dict, album: dict) -> Track:
     `album` is the inner album dict from a getAlbum response
     ({"album": {...}}), used as a fallback for album_name.
 
+    `fallback_mbid` is the recording MBID already held locally (from an offline
+    backfill, e.g. a MusicBrainz match for a file Navidrome has no tags for).
+    Upstream wins whenever Navidrome supplies one; the local id only fills the
+    gap. Without this, `db.merge` would reset every backfilled id to NULL on
+    the next sync.
+
     Library metadata only: play_count / rating / starred / last_played_at are
     per Subsonic account, so they are captured separately by
     `_annotation_from_song` and stored on TrackAnnotation.
@@ -309,6 +355,8 @@ def _build_track(song_data: dict, album: dict) -> Track:
     title = song_data.get("title")
     artist = song_data.get("artist")
     mbid = (song_data.get("musicBrainzId") or "").strip() or None
+    if mbid is None:
+        mbid = fallback_mbid or None
     return Track(
         id=song_data["id"],
         title=title or "Unknown",
